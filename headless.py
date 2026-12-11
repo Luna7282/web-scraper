@@ -390,7 +390,11 @@ def repair_canonical_tail(run_dir: str | Path, run_id: str, name: str = "canonic
     the incomplete tail into canonical.tail.<run_id>.bin and truncate the file
     to its last complete line. Never deletes data. Returns what was done, or
     None if the file was clean."""
+    from storage.writer import recover_pending
     path = Path(run_dir) / name   # items mode passes "items.jsonl"
+    recovered = recover_pending(str(path))  # a kill mid-append: finish that page first
+    if recovered:
+        return recovered
     if not path.exists():
         return None
     raw = path.read_bytes()
