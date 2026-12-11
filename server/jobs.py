@@ -66,6 +66,14 @@ def _write_json(path: str, data: dict) -> None:
 
 def _pid_alive(pid: int) -> bool:
     if os.name != "nt":
+        # A finished child we launched stays a zombie (JobManager never wait()s it) and
+        # os.kill(pid, 0) succeeds on a zombie: reap it first. Not our child (e.g. after a
+        # server restart) -> ChildProcessError, and its new parent reaps it instead.
+        try:
+            if os.waitpid(pid, os.WNOHANG)[0] == pid:
+                return False
+        except ChildProcessError:
+            pass
         try:
             os.kill(pid, 0)
             return True
