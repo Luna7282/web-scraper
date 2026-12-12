@@ -131,14 +131,90 @@ class TestAtomicPageWrites(unittest.IsolatedAsyncioTestCase):
                 await w.write("https://x.test/a", pairs)
             expected = "".join(json.dumps({**p, "source_url": "https://x.test/a"}) + "\n" for p in pairs)
             self.assertEqual(Path(path).read_bytes(), expected.encode("utf-8"))  # same bytes as before
-            self.assertEqual(calls, {"write": 1, "fsync": 1})
+            self.assertEqual(calls, {"write": 1, "fsync": 2})  # the page once into the file; .pending, then the file
+            self.assertEqual(os.listdir(d), ["canonical.jsonl"])  # .pending only exists mid-write
+
+
+PAGE1 = b"".join(json.dumps({"i": i, "t": "x" * 300}).encode() + b"\n" for i in range(40))
+PAGE2 = b"".join(json.dumps({"i": i, "t": "y" * 300}).encode() + b"\n" for i in range(40))
+
+
+class TestWriteAheadKillAtEachStep(unittest.TestCase):
+    """The on-disk state a SIGKILL leaves after each step of
+    append_page_atomically (page 1 already written, page 2 in flight), then
+    recovery. Every case must end as page 1 alone or pages 1+2, whole."""
+
+    def state(self, d, *, tmp=None, pending=False, file_tail=b"", name="c.jsonl"):
+        path = os.path.join(d, name)
+        Path(path).write_bytes(PAGE1 + file_tail)
+        if tmp is not None:
+            Path(path + ".pending.tmp").write_bytes(tmp)
+        if pending:
+            Path(path + ".pending").write_bytes(len(PAGE1).to_bytes(8, "little") + PAGE2)
+        return path
+
+    def check(self, path, expected, d):
+        writer_module.recover_pending(path)
+        self.assertEqual(Path(path).read_bytes(), expected)
+        self.assertEqual(os.listdir(d), [os.path.basename(path)])
+        self.assertIsNone(writer_module.recover_pending(path))  # idempotent: nothing left to do
+
+    def test_killed_while_writing_pending_tmp(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.check(self.state(d, tmp=b"\x00\x01half"), PAGE1, d)  # the page never reached the file
+
+    def test_killed_after_the_rename_before_the_append(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.check(self.state(d, pending=True), PAGE1 + PAGE2, d)
+
+    def test_killed_mid_append_cut_line_and_partial_page(self):
+        for cut in (1, 333, PAGE2.index(b"\n") + 1, len(PAGE2) - 1):  # mid-line, on a line boundary, last byte
+            with self.subTest(cut=cut), tempfile.TemporaryDirectory() as d:
+                self.check(self.state(d, pending=True, file_tail=PAGE2[:cut]), PAGE1 + PAGE2, d)
+
+    def test_killed_after_the_append_before_deleting_pending(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.check(self.state(d, pending=True, file_tail=PAGE2), PAGE1 + PAGE2, d)
+
+    def test_a_failed_append_is_undone_so_a_retry_cannot_duplicate(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "c.jsonl")
+            writer_module.append_page_atomically(path, PAGE1)
+            real_write = os.write
+
+            def half_then_disk_full(fd, data):
+                real_write(fd, bytes(data[:100]))
+                raise OSError(28, "No space left on device")
+            with patch.object(writer_module.os, "write", half_then_disk_full), self.assertRaises(OSError):
+                writer_module.append_page_atomically(path, PAGE2)
+            self.assertEqual(Path(path).read_bytes(), PAGE1)
+            writer_module.append_page_atomically(path, PAGE2)  # the caller retries
+            self.assertEqual(Path(path).read_bytes(), PAGE1 + PAGE2)
+            self.assertEqual(os.listdir(d), ["c.jsonl"])
+
+    def test_resume_repair_recovers_first(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.state(d, pending=True, file_tail=PAGE2[:500], name="canonical.jsonl")
+            self.assertEqual(headless.repair_canonical_tail(d, "r"), {"page_bytes_rewritten": len(PAGE2)})
+            self.assertEqual((Path(d) / "canonical.jsonl").read_bytes(), PAGE1 + PAGE2)
+            self.assertEqual(os.listdir(d), ["canonical.jsonl"])
+
+    def test_the_writer_recovers_before_preloading_urls(self):  # legacy runs skip headless resume
+        with tempfile.TemporaryDirectory() as d:
+            row = json.dumps({"question": "q", "answer": "a", "source_url": "https://x.test/p2"}).encode() + b"\n"
+            path = os.path.join(d, "canonical.jsonl")
+            Path(path).write_bytes(row[:10])  # page cut after 10 bytes
+            Path(path + ".pending").write_bytes((0).to_bytes(8, "little") + row)
+            self.assertTrue(Writer(path).already_written("https://x.test/p2"))
+            self.assertEqual(Path(path).read_bytes(), row)
 
 
 @SLOW
 @allow_network  # slow real-signal test: subprocesses, explicitly allowed past the network guard
 class TestKillMidAppend(unittest.TestCase):
-    """SIGKILL a process appending whole pages in a loop; every kill must leave
-    only complete pages (40 rows each) and no cut line."""
+    """SIGKILL a process appending whole pages in a loop; after recovery (resume
+    runs it first) every kill must leave only complete pages (40 rows each) and
+    no cut line. Without recovery, Linux cuts about 1% of kills mid-write()."""
 
     def test_sigkill_never_leaves_a_partial_page_or_a_cut_line(self):
         code = (
@@ -157,6 +233,7 @@ class TestKillMidAppend(unittest.TestCase):
                 time.sleep(rng.uniform(0.3, 0.6))  # past interpreter start-up, mid-loop
                 p.kill()
                 p.wait()
+                writer_module.recover_pending(path)  # what resume does before reading the file
                 raw = Path(path).read_bytes() if os.path.exists(path) else b""
                 self.assertTrue(raw == b"" or raw.endswith(b"\n"), f"kill {k}: cut line")
                 self.assertEqual(raw.count(b"\n") % 40, 0, f"kill {k}: partial page")
