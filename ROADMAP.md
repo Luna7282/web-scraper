@@ -1007,7 +1007,7 @@ Sizes: XS (<30 min), S (<2h), M (half day), L (multi-day).
     real local-embedding cosine similarity on a real content excerpt)
     correctly score it as relevant. 7 new tests in `tests/test_relevance.py`.
 
-50. **[Found 2026-11-20, Brief 1 Step 0 baseline on macOS] `server/jobs.py::_pid_alive()`
+50. **[FIXED on Linux (WSL): e2a8a94 reaps our finished job before the POSIX liveness check, merged into main 2026-12-13; macOS check still OPEN] [Found 2026-11-20, Brief 1 Step 0 baseline on macOS] `server/jobs.py::_pid_alive()`
     reports a finished job as `running` forever on POSIX.** On non-Windows
     it checks liveness with `os.kill(pid, 0)`, but `JobManager.start()`
     deliberately never `wait()`s/`poll()`s the `Popen` child (see the
